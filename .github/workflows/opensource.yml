@@ -1,0 +1,150 @@
+name: Open Source Analysis
+
+# Ningun job falla por encontrar vulnerabilidades: el objetivo es comparar resultados.
+# El job "report" une todo en consolidated-report.md. No se sube nada a la pestana
+# Security para no mezclarlo con los hallazgos de GHAS.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sonar:
+    name: Sonar (SAST)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v9
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: Export Sonar findings
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_PULL_REQUEST: ${{ github.event.pull_request.number }}
+          SONAR_BRANCH: ${{ github.ref_name }}
+        run: python3 .github/scripts/sonar_export.py .scannerwork/report-task.txt sonar.json
+
+      - name: Upload results
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-sonar
+          path: sonar.json
+          if-no-files-found: error
+
+  trivy:
+    name: Trivy (dependencias y secretos)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # Fijada por SHA: los tags de esta action fueron comprometidos en marzo de 2026.
+      - name: Trivy scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          format: json
+          output: trivy.json
+
+      - name: Upload results
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-trivy
+          path: trivy.json
+          if-no-files-found: error
+
+  gitleaks:
+    name: Gitleaks (secretos)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # La action termina en error cuando encuentra secretos; el paso siguiente
+      # distingue ese caso (exit-code 2) de un fallo real.
+      - name: Gitleaks scan
+        id: gitleaks
+        continue-on-error: true
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+          GITLEAKS_ENABLE_SUMMARY: "false" # el summary muestra solo el reporte consolidado
+
+      - name: Check scan status
+        if: steps.gitleaks.outcome == 'failure' && steps.gitleaks.outputs.exit-code != '2'
+        run: |
+          echo "::error::Gitleaks fallo por un motivo distinto a encontrar secretos"
+          exit 1
+
+      - name: Prepare results
+        run: mv results.sarif gitleaks.sarif
+
+      - name: Upload results
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-gitleaks
+          path: gitleaks.sarif
+          if-no-files-found: error
+
+  report:
+    name: Consolidated report
+    runs-on: ubuntu-latest
+    needs: [sonar, trivy, gitleaks]
+    if: ${{ !cancelled() }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: results-*
+          path: results
+
+      - name: Build report
+        env:
+          REPORT_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mkdir -p results
+          python3 .github/scripts/consolidated_report.py results consolidated-report.md
+
+      - name: Upload report
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: consolidated-report
+          path: consolidated-report.md
+          if-no-files-found: error
+
+      - name: Show report in summary
+        env:
+          REPORT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          {
+            echo "**[Descargar reporte (.md)]($REPORT_URL)**"
+            echo
+            cat consolidated-report.md
+          } >> "$GITHUB_STEP_SUMMARY"
